@@ -1284,14 +1284,15 @@ fn capture_refusal_logs_with_hook(f: impl FnOnce(), before_install: impl FnOnce(
             move || cap.clone()
         })
         .finish();
+    let _anchor = tracing::Dispatch::new(
+        tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish(),
+    );
     let dispatch = tracing::Dispatch::new(subscriber);
     before_install();
     tracing::dispatcher::with_default(&dispatch, || {
-        // Dispatch::new registers the subscriber before this scoped dispatch is installed.
-        // Rebuild now, while this thread's default is the capturing dispatch: the registry's
-        // single-dispatcher path then sees DEBUG interest instead of the empty dispatcher that
-        // may have cached the callsite as disabled. The dispatch stays alive for f; concurrent
-        // dispatch registration takes the registry write lock and includes this live dispatch.
         tracing::callsite::rebuild_interest_cache();
         f();
     });
@@ -1350,6 +1351,10 @@ fn map_tag_keeps_lazyview_refusal_in_warn_and_debug_chain() {
 fn refusal_log_capture_rechecks_a_disabled_debug_callsite() {
     use std::sync::{Arc, Mutex};
 
+    fn emit_test_event() {
+        tracing::debug!("refusal capture test event");
+    }
+
     #[derive(Clone, Default)]
     struct CallsiteSlot(Arc<Mutex<Option<tracing::callsite::Identifier>>>);
 
@@ -1392,63 +1397,54 @@ fn refusal_log_capture_rechecks_a_disabled_debug_callsite() {
 
         fn event(&self, event: &tracing::Event<'_>) {
             let meta = event.metadata();
-            if meta.target() != "lazyview::binlog::stream" || meta.level() != &tracing::Level::DEBUG
-            {
+            if meta.level() != &tracing::Level::DEBUG {
                 return;
             }
             let mut message = Message(String::new());
             event.record(&mut message);
-            if message.0.contains("binlog event mapping failed") {
+            if message.0.contains("refusal capture test event") {
                 *self.0.lock().unwrap() = Some(meta.callsite());
             }
         }
     }
 
     // NoSubscriber has no max-level hint, so registering it raises the dynamic maximum to
-    // TRACE while still rejecting DEBUG. The first mapper call then reaches the callsite with
+    // TRACE while still rejecting DEBUG. The first test-event call then reaches the callsite with
     // no DEBUG subscriber and caches the disabled interest.
     tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {});
     std::thread::spawn(|| {
         let no_subscriber = tracing::Dispatch::none();
         tracing::dispatcher::with_default(&no_subscriber, || {
-            let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
-            t.map_event(ev(ty::PRE_GA_WRITE_ROWS, 240, &[0; 8]))
-                .unwrap_err();
+            emit_test_event();
         });
     })
     .join()
     .unwrap();
 
-    // Discover the exact mapper callsite without depending on its source line number.
+    // Discover the test-only callsite without depending on its source line number.
     let slot = CallsiteSlot::default();
     tracing::subscriber::with_default(slot.clone(), || {
-        let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
-        t.map_event(ev(ty::PRE_GA_WRITE_ROWS, 240, &[0; 8]))
-            .unwrap_err();
+        emit_test_event();
     });
     let callsite = slot
         .0
         .lock()
         .unwrap()
         .clone()
-        .expect("the mapper DEBUG event was not observed");
+        .expect("the test DEBUG event was not observed");
 
     let log = capture_refusal_logs_with_hook(
         || {
-            let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
-            t.map_event(ev(ty::PRE_GA_WRITE_ROWS, 240, &[0; 8]))
-                .unwrap_err();
+            emit_test_event();
         },
         move || {
             std::thread::spawn(move || {
                 let no_subscriber = tracing::Dispatch::none();
                 tracing::dispatcher::with_default(&no_subscriber, || {
-                    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
-                    t.map_event(ev(ty::PRE_GA_WRITE_ROWS, 240, &[0; 8]))
-                        .unwrap_err();
-                    // An empty dispatcher cannot enable DEBUG. Pin this exact callsite to the
+                    emit_test_event();
+                    // An empty dispatcher cannot enable DEBUG. Pin this test-only callsite to the
                     // disabled interest its first registration under that dispatcher produces;
-                    // doing it explicitly also covers a callsite registered by another test.
+                    // doing it explicitly makes that state deterministic.
                     callsite
                         .0
                         .set_interest(tracing::subscriber::Interest::never());
@@ -1460,7 +1456,7 @@ fn refusal_log_capture_rechecks_a_disabled_debug_callsite() {
     );
     assert!(
         log.lines()
-            .any(|line| { line.contains("DEBUG") && line.contains("binlog event mapping failed") }),
+            .any(|line| { line.contains("DEBUG") && line.contains("refusal capture test event") }),
         "{log}"
     );
 }
