@@ -159,9 +159,12 @@ table read, and lazyview reads source tables with non-locking `SELECT`s.
   joined straight on the unit, such as `left_table JOIN right_table ON left_table.parent_id =
   right_table.id`, one without a primary key, unit columns that can only be indexed by a prefix) are
   written as a multiset: the new copies of each row value go in first, then the surplus old copies are
-  deleted one per copy by their exact values — for this keyless form, a unit is never absent in
-  between. Statements
-  are bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
+  deleted by their values. The diff and the delete compare DECIMALs by value (so `0` and `0.00` are
+  one value), and a float zero as `0` whatever its sign. Each delete is capped at the surplus copies it
+  removes (`LIMIT` on MySQL-family targets and a `ctid` subselect on PostgreSQL), so a statement cannot
+  remove more than the surplus after the new copies are in. For this keyless form, a unit is never absent
+  between the inserts and the deletes. Statements are bounded by `LAZYVIEW_WRITE_BATCH_ROWS`,
+  `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
   table built by a version without upserts lacks the family's row index and is rebuilt once on
   resume. On a table with a declared UNIQUE the writes of a chunk are ordered so that no statement
   takes a unique value another row of the chunk still holds: frees before takes, and a changed row that
@@ -231,7 +234,10 @@ table read, and lazyview reads source tables with non-locking `SELECT`s.
   change marks the view stale; with no rebuild in this run it is eligible immediately, and
   otherwise the next routine rebuild is eligible once `LAZYVIEW_FULL_REFRESH_MS` (60 s) has passed
   since the previous rebuild started. Changes arriving during a running build are marked for another
-  rebuild.
+  rebuild. Between refresh slots, the engine's floor (the saved and the reported position) leaves out
+  a maintained full-mode version's own buffer; a build in flight still holds the floor. The view's own
+  floor (`/stats` `since`) keeps it. Every start builds a full-mode view from a whole read
+  (`load_slots`; `try_resume` is the incremental views' path).
 * **Online changes.** New or changed definitions, renames, and source-table `ALTER`, `TRUNCATE` or
   `RENAME` are reconciled into a new version when the plan cannot be swapped in place. The new table
   then replaces the old one with an atomic swap (`RENAME TABLE` on MySQL-family targets and the

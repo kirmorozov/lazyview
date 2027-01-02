@@ -222,11 +222,13 @@ one key order shared by every writer, so concurrent chunks queue instead of dead
 transaction holds every row lock of the chunk until `COMMIT`, and each statement releases its locks
 at once. The rows that vanished are deleted by key and the changed and new rows upserted, or, for a
 view without a row key, the new copies of each row value go in first and the surplus old copies are
-deleted one per copy by their exact values (see [internals](internals.md)), in statements of
-`LAZYVIEW_WRITE_BATCH_ROWS` rows and `LAZYVIEW_WRITE_BATCH_BYTES` bytes. Tables without an index on
-the unit get one write at a time per target. Errors of an overloaded or unreachable server (too many
-connections, lock wait timeout, deadlock, lost connection, `LAZYVIEW_TARGET_TIMEOUT_MS`) are retried
-up to 3 times with backoff and never lead to a rebuild. The retryable list is the MySQL family's
+deleted one per copy by their values (see [internals](internals.md)), in statements of
+`LAZYVIEW_WRITE_BATCH_ROWS` rows and `LAZYVIEW_WRITE_BATCH_BYTES` bytes. DECIMALs are compared by value
+and float zero as `0` whatever its sign; each delete is capped at the surplus copies it removes. Tables
+without an index on the unit get one write at a time per target. Errors of an overloaded or unreachable
+server (too many connections, lock wait timeout, deadlock, lost connection,
+`LAZYVIEW_TARGET_TIMEOUT_MS`) are retried up to 3 times with backoff and never lead to a rebuild. The
+retryable list is the MySQL family's
 (`is_transient`, [`src/source/mod.rs`](../src/source/mod.rs) — the deadlock 1213 and the lock-wait
 timeout 1205 among its fourteen codes), plus PostgreSQL's lost backends and write-conflict codes at
 the retry's own predicate (`is_overload`, [`src/supervisor.rs`](../src/supervisor.rs)): 40P01, 40001
