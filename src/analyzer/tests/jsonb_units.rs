@@ -271,6 +271,7 @@ fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinne
         Scoping {
             having_output_alias: false,
             functional_dependency_on_pk: true,
+            string_agg: true,
             jsonb_units: true,
             ..Scoping::MYSQL
         }

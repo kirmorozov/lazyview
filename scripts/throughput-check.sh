@@ -8,7 +8,7 @@
 #   usage: scripts/throughput-check.sh [options] LOG...
 #
 #     --summary FILE     append the markdown table to FILE (the runner's $GITHUB_STEP_SUMMARY)
-#     --shapes LIST      the shapes the run must report (default: the five of
+#     --shapes LIST      the shapes the run must report (default: those of
 #                        tests/common/benchwork.rs `shapes()`; --self-test pins the list to that file)
 #     --leg source|pg    which leg this log is: the source leg or the PostgreSQL-target leg
 #     --flavor NAME      the flavor name the log's TABLE lines must carry (the LAZYVIEW_TEST_DSNS key)
@@ -54,9 +54,9 @@
 # Exit codes: 0 the report is trustworthy; 1 it is not (the `::error::` reasons above); 2 usage.
 set -uo pipefail
 
-# The five shapes of the plan's §1, as tests/common/benchwork.rs `shapes()` names them. --self-test
+# The shapes of the plan's §1 (and the fan-out one), as tests/common/benchwork.rs `shapes()` names them. --self-test
 # fails when the two lists disagree, so this one cannot drift from the suite silently.
-DEFAULT_SHAPES="simple join aggregate cascade setop"
+DEFAULT_SHAPES="simple join fanout aggregate cascade setop"
 SHAPES=$DEFAULT_SHAPES
 # The four names of tests/bench_throughput.rs this script reads, and they are NOT interchangeable: the
 # `bench start` header carries the label `run(Leg::Source, ...)` passes down to scenario()

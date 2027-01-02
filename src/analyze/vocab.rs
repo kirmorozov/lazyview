@@ -1,7 +1,5 @@
 use super::*;
 
-pub(crate) use crate::analyzer::AGGREGATES;
-
 // The function vocabularies (NULL_STRICT, STAR_USING) live in the dialect
 // (`crate::dialect::mysql`), which travels with the copy set; these are the analyzer's old
 // paths, kept for the call sites `dialect-call-sites` closes. G8 moved the function check to

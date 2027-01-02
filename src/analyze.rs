@@ -30,6 +30,7 @@ pub(crate) mod follow;
 mod parse;
 mod pg_types;
 mod plan;
+mod reroot;
 mod routes;
 mod vocab;
 

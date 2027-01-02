@@ -22,6 +22,8 @@ mod keys;
 mod lifecycle;
 #[path = "regressions/pinned.rs"]
 mod pinned;
+#[path = "regressions/reroot.rs"]
+mod reroot;
 #[path = "regressions/short_image.rs"]
 mod short_image;
 #[path = "regressions/state.rs"]

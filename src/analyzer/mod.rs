@@ -27,19 +27,19 @@ use anyhow::Result;
 use sqlparser::ast::{Query, SetExpr, TableFactor};
 
 use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
-pub(crate) use normalize::expr_key;
-pub(crate) use normalize::is_semi_marker;
+#[cfg(test)]
+pub(crate) use normalize::AGGREGATES;
+pub(crate) use normalize::{expr_key, is_aggregate, is_semi_marker};
 
 #[cfg(test)]
 pub(crate) use ast::ARGUMENT_NODE_CHECKS;
 pub(crate) use ast::{
-    and_all, binary, call, cast, exists, function_name, has_subquery, is_in, number,
-    object_table_ref, one_when, table_factor, visit_expressions_mut_with_argument_kinds,
+    and_all, binary, call, cast, exists, function_name, has_subquery, is_in, null_without_row,
+    number, object_table_ref, one_when, table_factor, visit_expressions_mut_with_argument_kinds,
     visit_expressions_with_argument_kinds,
 };
 #[cfg(test)]
 pub(crate) use names::has_comment_in;
-pub(crate) use normalize::AGGREGATES;
 pub(crate) use source::Text;
 
 /// The block planner's reason for a group key on the NULL side of a LEFT JOIN.
@@ -110,7 +110,7 @@ pub fn analyze(
     // Judge the statement as the user wrote it, before normalization can mint planner-only
     // calls such as the IF used by null_without_row. Normalized blocks skip this check when
     // they are lowered back into the block planner.
-    if let Some(reason) = analyze::determinism_reason(def, default_schema, tables) {
+    if let Some(reason) = analyze::determinism_reason(def, default_schema, tables)? {
         return lower::full_plan(def, default_schema, tables, &reason).map(Outcome::Plan);
     }
     let out = analyze_block(def, default_schema, tables, opts)?;

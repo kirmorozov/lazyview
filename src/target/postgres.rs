@@ -3402,9 +3402,10 @@ fn null_cell(col: &MvCol, nullable: bool) -> Value {
 /// two engines' rows with no change of its own. A cell that does not parse stays `Bytes` - a
 /// surprise stays visible instead of quietly becoming a NULL.
 ///
-/// Decided once per column of a read: every row loop that decodes the target's or a PostgreSQL
-/// source's text ([`PgConn::read_old`], [`PgConn::read_materialized`], [`TargetUnitsPg`],
-/// `crate::pgsrc::build::BuildRead`) builds one per column before its first row.
+/// Decided once per column of a read: every row loop that decodes the target's text
+/// ([`PgConn::read_old`], [`PgConn::read_materialized`], [`TargetUnitsPg`]) builds one per column
+/// before its first row. PostgreSQL source reads use [`crate::datum::Datum::from_pg_text`] through
+/// [`crate::pgsrc::read`].
 ///
 /// Cost. Once per column per read ([`Self::of`]): [`pg_type`] and the type's lower case, O(type
 /// text) with a few `String`s. Per cell ([`Self::value`]): no query and no collection walked; a
@@ -3414,9 +3415,9 @@ fn null_cell(col: &MvCol, nullable: bool) -> Value {
 /// bytes for `Text` (numeric/text/jsonb), a decoded `Bytea`, or a cell that does not parse. The
 /// callers' rows per statement: [`TargetUnitsPg`] at most its `limit` (`LIMIT`, `cfg.query_chunk`
 /// clamped by [`crate::mv::chunk_limit`]), `read_materialized` at most `per` (`LIMIT`, the same
-/// clamp), `read_old` the rows of one [`UnitChunk`]'s keys (or the whole-view fallback's, `None`),
-/// and the build read one `FETCH FORWARD` of the fill's chunk; each holds one output row vector of
-/// its column count per row, and a cell's text is borrowed from the driver's row.
+/// clamp), and `read_old` the rows of one [`UnitChunk`]'s keys (or the whole-view fallback's,
+/// `None`); each holds one output row vector of its column count per row, and a cell's text is
+/// borrowed from the driver's row.
 #[derive(Debug, Clone)]
 pub(crate) struct CellRead {
     form: CellForm,

@@ -142,3 +142,19 @@ pub fn samples(p: &ViewPlan, l: &Layout, ints: &[i64]) -> anyhow::Result<Vec<Sam
     }
     Ok(out)
 }
+
+/// The lookup of the changes `images` of table `alias`, as a flush sends it, and the statement main
+/// sent before the join graph was re-rooted at the units (`SELECT DISTINCT` over the whole join),
+/// which takes the same values: the oracle of the exactness tests. One chunk (`images` is small).
+pub fn lookup_pair(
+    p: &ViewPlan,
+    alias: usize,
+    images: &KeySet,
+) -> anyhow::Result<(Sample, String)> {
+    let parts = [(alias, images, &[][..])];
+    let mut run = LookupRun::new(p, &parts, usize::MAX)?;
+    let (sql, values) = run.next().ok_or_else(|| anyhow::anyhow!("no lookup"))?;
+    anyhow::ensure!(run.next().is_none(), "one chunk expected");
+    let reference = crate::analyze::follow::reference_sql(p, alias, images.len())?;
+    Ok((sample("lookup", sql, values), reference))
+}

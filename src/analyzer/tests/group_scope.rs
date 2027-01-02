@@ -65,6 +65,7 @@ fn the_mysql_family_answers_are_the_ones_the_analyzer_has_always_taken() {
         Scoping {
             having_output_alias: false,
             functional_dependency_on_pk: true,
+            string_agg: true,
             jsonb_units: true,
             ..Scoping::MYSQL
         }

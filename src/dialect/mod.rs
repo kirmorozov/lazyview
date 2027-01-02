@@ -9,8 +9,7 @@
 //! session renderings (the statements a session is set up with and the `sql_mode` they carry), the
 //! row-value normalizations (the BIT and TIME canonical forms, the JSON canonical text) and the
 //! identifier case rule. The MySQL family has all of them; [`postgres`] has its parse profile,
-//! its case rule, its source-read rendering (the build read's text `SELECT`, [`source_select`]),
-//! its function vocabularies and type kinds (`pgsrc-fn-vocab`) and its [`Scoping`] answers
+//! its case rule, its function vocabularies and type kinds (`pgsrc-fn-vocab`) and its [`Scoping`] answers
 //! (`pgsrc-group-scope`); the files that decide a `GROUP BY`/`HAVING` scope or a
 //! construct refusal ask [`scoping`] instead of assuming MySQL's. A new family adds
 //! its own answers next to these rather than branching on a server name at the call site.
@@ -299,8 +298,9 @@ pub(crate) fn null_strict(family: Family) -> &'static [&'static str] {
     }
 }
 
-/// The builtins whose value is text whatever their arguments are (`string_agg`/`GROUP_CONCAT`,
-/// `to_char`/`DATE_FORMAT`, the plain string builtins).
+/// The builtins whose value is text whatever their arguments are (`GROUP_CONCAT`,
+/// `to_char`/`DATE_FORMAT`, the plain string builtins). Overloads with different result types,
+/// such as PostgreSQL's `string_agg`, are answered by the analyzer instead.
 pub(crate) fn str_functions(family: Family) -> &'static [&'static str] {
     match family {
         Family::Mysql => mysql::STR_FUNCTIONS,
@@ -480,9 +480,8 @@ impl Scoping {
     ///   `crate::analyzer::build::lateral_refusal` (which refuses it for the MySQL family too) and
     ///   both by the parse profile ([`postgres::tokenize_view`], which reads these flags, not its own
     ///   copy of the rule). The PR that accepts one flips it here; no new seam appears at either site.
-    /// * `string_agg`: off, as it is today. The server does have the ordered string aggregate, but
-    ///   the flag is read by the row that makes aggregate recognition per family (the vocabulary
-    ///   work of S4c gave the tables, not the reading); it turns on with its own proof, here.
+    /// * `string_agg`: on. The ordered aggregate is recognized by the family-aware aggregate
+    ///   check; its result type is still decided per overload, never assumed to be text.
     /// * `jsonb_units`: on (PR S4e). A `jsonb` value may carry a unit key on this family. The unit
     ///   filter is `crate::target::postgres`'s `filter_bind`: it binds every key as an untyped text
     ///   parameter — no MySQL `CAST(? AS JSON)` — so the server types it as `jsonb` in the position
@@ -503,7 +502,7 @@ impl Scoping {
         functional_dependency_on_pk: true,
         lateral: false,
         distinct_on: false,
-        string_agg: false,
+        string_agg: true,
         jsonb_units: true,
     };
 }
