@@ -61,7 +61,7 @@ const VIEWS: &[(&str, bool)] = &[
     // A LEFT JOIN nothing reads but its own ON (with a filter), behind a child.
     (
         "SELECT e.id, i.qty FROM entities e JOIN items i ON i.entity_id = e.id \
-         LEFT JOIN dims d ON d.id = i.dim_id AND d.kind = 1",
+         LEFT JOIN dims d ON d.id = i.dim_id AND i.qty > 1",
         true,
     ),
     // A LEFT JOIN the WHERE reads: the join graph cannot be cut, main's statement stays.

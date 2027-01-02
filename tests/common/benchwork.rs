@@ -37,7 +37,7 @@ pub struct Shape {
     pub cascade_deletes: bool,
 }
 
-/// The five shapes of the plan's section 1, over `entities` / `items` / `links`.
+/// The shapes of the plan's section 1 (and the fan-out one), over `entities` / `items` / `links`.
 ///
 /// `targets` is the leg's target name (`None` = every view on the source). A chained view's
 /// upstream lives on the source too, the way `tests/targets.rs:597-606` does it, because the
@@ -73,6 +73,21 @@ pub fn shapes(targets: Option<&str>) -> Vec<Shape> {
                 "SELECT e.id AS eid, e.region AS region, i.id AS iid, i.cat AS cat, i.price AS price, \
                  l.kind AS kind FROM entities e JOIN links l ON l.entity_id = e.id \
                  JOIN items i ON i.id = l.item_id",
+            ))],
+            chained: Vec::new(),
+            incremental: true,
+            cascade_deletes: false,
+        },
+        Shape {
+            name: "fanout",
+            what: "group key of the unit table over a 1:N child and a constant-filtered link table, \
+                   the looked-up table changed",
+            base: vec![on(ViewSpec::new(
+                "b_fanout",
+                Kind::Incremental,
+                "SELECT e.region AS region, COUNT(*) AS n, SUM(i.qty) AS qty_sum FROM entities e \
+                 JOIN links l ON l.entity_id = e.id JOIN items i ON i.id = l.item_id \
+                 WHERE l.kind = 'k1' GROUP BY e.region",
             ))],
             chained: Vec::new(),
             incremental: true,
