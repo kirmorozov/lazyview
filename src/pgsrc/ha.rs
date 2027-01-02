@@ -1353,6 +1353,12 @@ mod tests {
     fn logged_at_connect(answer: &Result<Readiness>) -> Vec<(tracing::Level, String)> {
         use tracing_subscriber::layer::SubscriberExt;
         let logged = Logged::default();
+        let _anchor = tracing::Dispatch::new(
+            tracing_subscriber::fmt::Subscriber::builder()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
         tracing::subscriber::with_default(
             tracing_subscriber::registry::Registry::default().with(logged.clone()),
             || {
