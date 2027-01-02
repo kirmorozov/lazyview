@@ -236,30 +236,6 @@ async fn cost(ctx: &Ctx, tag: &str, marks: usize) -> Result<((u64, u64), (u64, u
     let images: KeySet = [key].into_iter().collect();
     let (new, reference) = lookup_pair(&plan, a, &images)?;
     ensure!(!new.sql.contains("DISTINCT"), "{}", new.sql);
-    for sql in [&new.sql, &reference] {
-        let plan: Vec<Row> = c
-            .exec(format!("EXPLAIN {sql}"), Params::Positional(new.values.clone()))
-            .await?;
-        for r in plan {
-            println!("  EXPLAIN {marks}: {:?}", r.unwrap());
-        }
-    }
-    // Experiment: other shapes of the same question (printed, not asserted).
-    let d = "(SELECT CAST(? AS SIGNED) AS `id` UNION ALL SELECT CAST(? AS SIGNED)) AS `d`";
-    let alts = [
-        ("siblings", format!("SELECT e.id FROM entities e WHERE EXISTS (SELECT 1 FROM items i WHERE i.entity_id = e.id AND EXISTS (SELECT 1 FROM {d} WHERE d.id = i.dim_id)) AND EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id)")),
-        ("siblings-first", format!("SELECT e.id FROM entities e WHERE EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id) AND EXISTS (SELECT 1 FROM items i WHERE i.entity_id = e.id AND EXISTS (SELECT 1 FROM {d} WHERE d.id = i.dim_id))")),
-        ("changed-first", format!("SELECT e.id FROM entities e WHERE EXISTS (SELECT 1 FROM {d}, items i WHERE d.id = i.dim_id AND i.entity_id = e.id) AND EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id)")),
-        ("in", format!("SELECT e.id FROM entities e WHERE e.id IN (SELECT i.entity_id FROM items i WHERE i.dim_id IN (SELECT d.id FROM {d})) AND EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id)")),
-    ];
-    let mut alt_costs = Vec::new();
-    for (name, sql) in &alts {
-        let (r0, t0) = counters(&mut c).await?;
-        let got = answer(&mut c, sql, &new.values).await?;
-        let (r1, t1) = counters(&mut c).await?;
-        alt_costs.push((*name, r1 - r0, t1 - t0, got.len()));
-    }
-    println!("ALT {marks}: {alt_costs:?}");
     let mut measure = async |sql: &str| -> Result<(u64, u64)> {
         let (r0, t0) = counters(&mut c).await?;
         let _ = answer(&mut c, sql, &new.values).await?;

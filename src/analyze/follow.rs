@@ -463,8 +463,8 @@ pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
 }
 
 /// The units a change of the aliases `set` touches, the join graph re-rooted at the units: the
-/// tables the units read (the roots) in the FROM clause, every other table a nested `EXISTS` with
-/// the conjuncts that read it, the tables of `set` as their changed rows (a LEFT JOIN of them read
+/// tables the units read (the roots) in the FROM clause, every other table in an `EXISTS` (the
+/// tables one conjunct reads together in one, joined inside it) with the conjuncts that read it, the tables of `set` as their changed rows (a LEFT JOIN of them read
 /// as an inner one, the refresh of the units recomputes any NULL extension). A LEFT JOINed table
 /// nothing else reads and that did not change is left out. No join multiplies rows, so no
 /// `DISTINCT`.
@@ -500,18 +500,19 @@ fn lookup_rooted(v: &ViewPlan, r: &Rooted, set: &[usize]) -> Statement {
         relation: table(a),
         joins: vec![],
     };
-    let mut inner: Option<Expr> = None;
-    for (k, b) in r.below.iter().enumerate().rev() {
-        if b.left && !set.contains(&b.alias) {
-            continue;
-        }
-        let mut cs = conds(Some(k));
-        cs.extend(inner.take());
-        let one = vec![SelectItem::UnnamedExpr(number(1))];
-        inner = Some(exists(select(one, vec![single(b.alias)], and(cs))));
-    }
     let mut outer = conds(None);
-    outer.extend(inner);
+    for comp in 0..r.comps {
+        let tables: Vec<TableWithJoins> = r
+            .below
+            .iter()
+            .filter(|b| b.comp == comp && (!b.left || set.contains(&b.alias)))
+            .map(|b| single(b.alias))
+            .collect();
+        if !tables.is_empty() {
+            let one = vec![SelectItem::UnnamedExpr(number(1))];
+            outer.push(exists(select(one, tables, and(conds(Some(comp))))));
+        }
+    }
     let from = r.roots.iter().map(|&a| single(a)).collect();
     units_from(v, from, and(outer), false)
 }
@@ -988,8 +989,8 @@ impl Put<'_> {
 
 impl Lookup {
     /// [`Self::fill`] of a re-rooted statement ([`Rooted`]): the roots, then the conjuncts that
-    /// read roots only, then one nested `EXISTS` per table below them that the lookup reads, each
-    /// with the conjuncts that stand at its level. The parameters go in the order the text has
+    /// read roots only, then one `EXISTS` per group of tables below them that the lookup reads,
+    /// each with the conjuncts that stand in it. The parameters go in the order the text has
     /// them.
     ///
     /// Cost (guard R3): as [`Self::fill`]: O(P*(C + Q) + S) per statement, P the plan's tables, Q
@@ -1009,17 +1010,24 @@ impl Lookup {
         n.roots.iter().for_each(|p| put.put(&mut sql, p));
         let mut sep = " WHERE ";
         self.conds(n, weak, None, &mut put, (&mut sql, &mut sep));
-        let mut open = 0;
-        for (k, b) in rooted.below.iter().enumerate() {
-            if b.left && put.given(&n.below[k]).is_none() {
+        for comp in 0..rooted.comps {
+            let kept: Vec<usize> = (0..rooted.below.len())
+                .filter(|&k| rooted.below[k].comp == comp)
+                .filter(|&k| !rooted.below[k].left || put.given(&n.below[k]).is_some())
+                .collect();
+            if kept.is_empty() {
                 continue;
             }
             sql.extend([sep, "EXISTS (SELECT 1 FROM "]);
-            put.put(&mut sql, &n.below[k]);
-            (sep, open) = (" WHERE ", open + 1);
-            self.conds(n, weak, Some(k), &mut put, (&mut sql, &mut sep));
+            for (i, &k) in kept.iter().enumerate() {
+                sql.push_str(if i == 0 { "" } else { ", " });
+                put.put(&mut sql, &n.below[k]);
+            }
+            let mut inner = " WHERE ";
+            self.conds(n, weak, Some(comp), &mut put, (&mut sql, &mut inner));
+            sql.push(')');
+            sep = " AND ";
         }
-        sql.extend(std::iter::repeat_n(")", open));
         (sql, put.order)
     }
 

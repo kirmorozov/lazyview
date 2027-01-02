@@ -4,8 +4,9 @@
 //! conjuncts its edges and filters. A statement that asks for the units of some rows of it (the
 //! lookups of a flush) needs the rows of the aliases its units read - the roots - and only the
 //! existence of a match in every other table. So the lookup is a new tree: the roots in its FROM
-//! clause, every other table a nested `EXISTS` along the graph, the conjuncts each placed where
-//! the last table they read is in scope. No join that multiplies rows remains, so nothing needs a
+//! clause, every other table in an `EXISTS` (the tables some conjunct reads together in one, as a
+//! plain join inside it: the servers plan that as a semi-join that stops at the first match),
+//! the conjuncts each placed in the `EXISTS` of the tables they read. No join that multiplies rows remains, so nothing needs a
 //! `DISTINCT`: the roots' own rows that repeat a unit are bounded by the matching rows of the
 //! roots and collapse in the client's `UnitSet` (`engine::read`).
 //!
@@ -25,8 +26,9 @@ use crate::analyzer::visit_expressions_with_argument_kinds;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Conjunct {
     pub(crate) expr: Expr,
-    /// The nested table (index in [`Rooted::below`]) it goes under: the last one it reads.
-    /// `None`: it reads roots only (or nothing) and stands in the outermost WHERE.
+    /// The `EXISTS` (index of a [`Below::comp`]) it stands in: the one of the tables below the
+    /// roots that it reads. `None`: it reads roots only (or nothing) and stands in the outermost
+    /// WHERE.
     pub(crate) level: Option<usize>,
     /// The ON of a LEFT JOINed table: it stands only in a lookup of that table's changes, which
     /// reads it as an inner join ([`Below::left`]).
@@ -37,6 +39,8 @@ pub(crate) struct Conjunct {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Below {
     pub(crate) alias: usize,
+    /// The `EXISTS` it stands in: tables that one conjunct reads together stand in one.
+    pub(crate) comp: usize,
     /// LEFT JOINed and read by no conjunct but its own ON: a row of it never decides which units
     /// a row of the others reaches, so a lookup of a change elsewhere leaves it out; a lookup of
     /// its own changes reads the changed rows as an inner join.
@@ -56,7 +60,9 @@ pub(crate) struct Rooted {
     pub(crate) own: Vec<Conjunct>,
     /// The conjuncts of [`ViewPlan::lookup_where`].
     pub(crate) weak: Vec<Conjunct>,
-    /// Per semi-join of the plan: the nested table it goes under, as for a [`Conjunct`].
+    /// The number of `EXISTS`: groups of tables below the roots that some conjunct reads together.
+    pub(crate) comps: usize,
+    /// Per semi-join of the plan: the `EXISTS` it stands in, as for a [`Conjunct`].
     pub(crate) semi_levels: Vec<Option<usize>>,
     /// The whole graph is one table: the lookup is the view's own WHERE over it.
     pub(crate) flat: bool,
@@ -201,14 +207,58 @@ impl Rooted {
             if left && read.contains(&a) {
                 return None;
             }
-            below.push(Below { alias: a, left });
+            below.push(Below {
+                alias: a,
+                comp: 0,
+                left,
+            });
         }
-        let level_of = |reads: &BTreeSet<usize>| {
+        // The tables one conjunct reads together stand in one EXISTS: union them.
+        let at_below = |reads: &BTreeSet<usize>| -> Vec<usize> {
             reads
                 .iter()
                 .filter_map(|a| below.iter().position(|b| b.alias == *a))
-                .max()
+                .collect()
         };
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        let mut parent: Vec<usize> = (0..below.len()).collect();
+        let mut all_reads: Vec<BTreeSet<usize>> = Vec::new();
+        for (_, es) in &ons {
+            for e in es {
+                all_reads.push(reads(e)?);
+            }
+        }
+        for e in own.iter().chain(&weak) {
+            all_reads.push(reads(e)?);
+        }
+        all_reads.extend(semi_reads.iter().cloned());
+        for r in &all_reads {
+            let ks = at_below(r);
+            for w in ks.windows(2) {
+                let (x, y) = (find(&mut parent, w[0]), find(&mut parent, w[1]));
+                parent[x] = y;
+            }
+        }
+        let mut comp_ids: Vec<usize> = Vec::new();
+        let mut comp_of = Vec::with_capacity(below.len());
+        for k in 0..below.len() {
+            let root = find(&mut parent, k);
+            let id = comp_ids.iter().position(|&r| r == root).unwrap_or_else(|| {
+                comp_ids.push(root);
+                comp_ids.len() - 1
+            });
+            comp_of.push(id);
+        }
+        for (k, b) in below.iter_mut().enumerate() {
+            b.comp = comp_of[k];
+        }
+        let level_of = |reads: &BTreeSet<usize>| at_below(reads).first().map(|&k| comp_of[k]);
         let conjuncts = |es: &[Expr], owner: Option<usize>| -> Option<Vec<Conjunct>> {
             es.iter()
                 .map(|e| {
@@ -237,6 +287,7 @@ impl Rooted {
             ons: on_conjuncts,
             own: conjuncts(&own, None)?,
             weak: conjuncts(&weak, None)?,
+            comps: comp_ids.len(),
             semi_levels: semi_reads.iter().map(level_of).collect(),
             below,
             flat,
