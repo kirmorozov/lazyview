@@ -80,14 +80,14 @@ pub fn shapes(targets: Option<&str>) -> Vec<Shape> {
         },
         Shape {
             name: "fanout",
-            what: "group key of the unit table over a 1:N child and a constant-filtered link table, \
-                   the looked-up table changed",
+            what: "per-unit group over a 1:N child and a constant-filtered link table, the \
+                   looked-up table changed",
             base: vec![on(ViewSpec::new(
                 "b_fanout",
                 Kind::Incremental,
-                "SELECT e.region AS region, COUNT(*) AS n, SUM(i.qty) AS qty_sum FROM entities e \
+                "SELECT e.id AS eid, COUNT(*) AS n, SUM(i.qty) AS qty_sum FROM entities e \
                  JOIN links l ON l.entity_id = e.id JOIN items i ON i.id = l.item_id \
-                 WHERE l.kind = 'k1' GROUP BY e.region",
+                 JOIN items m ON m.entity_id = e.id WHERE l.kind = 'k1' GROUP BY e.id",
             ))],
             chained: Vec::new(),
             incremental: true,
