@@ -130,7 +130,8 @@ fn reroot_lookups_return_the_units_of_main() {
                 let cols = plan.aliases[a].image_cols.len();
                 // Every single image, then all of them at once: the old and the new image of a row
                 // that moves between units are two of the keys of one lookup.
-                let mut sets: Vec<Vec<Key>> = combos(cols, &vals).into_iter().map(|k| vec![k]).collect();
+                let mut sets: Vec<Vec<Key>> =
+                    combos(cols, &vals).into_iter().map(|k| vec![k]).collect();
                 sets.push(combos(cols, &vals));
                 for keys in sets {
                     let images: KeySet = keys.into_iter().collect();
@@ -140,8 +141,8 @@ fn reroot_lookups_return_the_units_of_main() {
                         "{select}: alias {a} statement {}",
                         new.sql
                     );
-                    let got = answer(&mut c, &new.sql, &new.values).await?;
                     let want = answer(&mut c, &reference, &new.values).await?;
+                    let got = answer(&mut c, &new.sql, &new.values).await?;
                     ensure!(
                         got == want,
                         "{select}: alias {a} images {images:?}\n new {}\n got {got:?}\n ref {reference}\n want {want:?}",
@@ -153,7 +154,10 @@ fn reroot_lookups_return_the_units_of_main() {
             }
         }
         // (The comparison must have had units to compare.)
-        ensure!(nonempty > 20, "only {nonempty} of {asked} lookups found a unit");
+        ensure!(
+            nonempty > 20,
+            "only {nonempty} of {asked} lookups found a unit"
+        );
         Ok(())
     });
 }
@@ -172,7 +176,10 @@ async fn counters(c: &mut Conn) -> Result<(u64, u64)> {
             .map(|(_, v)| v.parse::<u64>().unwrap_or(0))
             .sum()
     };
-    Ok((get(&|n| n.starts_with("Handler_read")), get(&|n| n == "Created_tmp_tables")))
+    Ok((
+        get(&|n| n.starts_with("Handler_read")),
+        get(&|n| n == "Created_tmp_tables"),
+    ))
 }
 
 /// What one lookup costs: (rows read, temp tables made) by the statement the flush sends and by
@@ -185,10 +192,22 @@ async fn cost(ctx: &Ctx, tag: &str, marks: usize) -> Result<((u64, u64), (u64, u
         exec(&mut c, s).await?;
     }
     let units = 40usize;
-    let e: Vec<String> = (1..=units).map(|i| format!("({i}, {}, NULL)", i % 3)).collect();
-    exec(&mut c, &format!("INSERT INTO entities VALUES {}", e.join(","))).await?;
-    exec(&mut c, "INSERT INTO dims VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 2)").await?;
-    let i: Vec<String> = (1..=units).map(|i| format!("({i}, {i}, {}, 1)", i % 5 + 1)).collect();
+    let e: Vec<String> = (1..=units)
+        .map(|i| format!("({i}, {}, NULL)", i % 3))
+        .collect();
+    exec(
+        &mut c,
+        &format!("INSERT INTO entities VALUES {}", e.join(",")),
+    )
+    .await?;
+    exec(
+        &mut c,
+        "INSERT INTO dims VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 2)",
+    )
+    .await?;
+    let i: Vec<String> = (1..=units)
+        .map(|i| format!("({i}, {i}, {}, 1)", i % 5 + 1))
+        .collect();
     exec(&mut c, &format!("INSERT INTO items VALUES {}", i.join(","))).await?;
     for chunk in (1..=units * marks).collect::<Vec<_>>().chunks(500) {
         let m: Vec<String> = chunk
@@ -217,6 +236,14 @@ async fn cost(ctx: &Ctx, tag: &str, marks: usize) -> Result<((u64, u64), (u64, u
     let images: KeySet = [key].into_iter().collect();
     let (new, reference) = lookup_pair(&plan, a, &images)?;
     ensure!(!new.sql.contains("DISTINCT"), "{}", new.sql);
+    for sql in [&new.sql, &reference] {
+        let plan: Vec<Row> = c
+            .exec(format!("EXPLAIN {sql}"), Params::Positional(new.values.clone()))
+            .await?;
+        for r in plan {
+            println!("  EXPLAIN {marks}: {:?}", r.unwrap());
+        }
+    }
     let mut measure = async |sql: &str| -> Result<(u64, u64)> {
         let (r0, t0) = counters(&mut c).await?;
         let _ = answer(&mut c, sql, &new.values).await?;
@@ -231,7 +258,9 @@ fn reroot_lookup_reads_flat_at_two_sizes() {
     scenario("reroot_cost", |ctx| async move {
         let (small_new, small_ref) = cost(&ctx, "rr_cost_1", 10).await?;
         let (big_new, big_ref) = cost(&ctx, "rr_cost_2", 100).await?;
-        println!("rows read / temp tables, 10 marks per unit: new {small_new:?} main {small_ref:?}");
+        println!(
+            "rows read / temp tables, 10 marks per unit: new {small_new:?} main {small_ref:?}"
+        );
         println!("rows read / temp tables, 100 marks per unit: new {big_new:?} main {big_ref:?}");
         // Flat: ten times the child rows per unit, the same rows read.
         ensure!(
@@ -239,8 +268,14 @@ fn reroot_lookup_reads_flat_at_two_sizes() {
             "rows read grew with the child rows: {small_new:?} -> {big_new:?}"
         );
         // Not more than the statement it replaces, at either size, and that one grows.
-        ensure!(small_new.0 <= small_ref.0 && big_new.0 <= big_ref.0, "{small_new:?} {small_ref:?} {big_new:?} {big_ref:?}");
-        ensure!(big_ref.0 > small_ref.0, "the reference did not grow: {small_ref:?} -> {big_ref:?}");
+        ensure!(
+            small_new.0 <= small_ref.0 && big_new.0 <= big_ref.0,
+            "{small_new:?} {small_ref:?} {big_new:?} {big_ref:?}"
+        );
+        ensure!(
+            big_ref.0 > small_ref.0,
+            "the reference did not grow: {small_ref:?} -> {big_ref:?}"
+        );
         ensure!(
             small_new.1 <= small_ref.1 && big_new.1 <= big_ref.1,
             "temp tables: new {small_new:?} {big_new:?} main {small_ref:?} {big_ref:?}"
