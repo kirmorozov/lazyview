@@ -137,11 +137,11 @@ fn plan_renderings_formulations() {
             lookups: &[
                 (
                     "e",
-                    r#"SELECT DISTINCT `l`.`id` FROM link l JOIN (R) AS `e` ON e.id = l.ent_id WHERE (NOT EXISTS (SELECT 1 FROM attr a WHERE (`a`.v > 5) AND (`a`.ent_id = e.id)))"#,
+                    r#"SELECT `l`.`id` FROM `db`.`link` AS `l` WHERE EXISTS (SELECT 1 FROM (R) AS `e` WHERE (e.id = l.ent_id) AND (NOT EXISTS (SELECT 1 FROM attr a WHERE (`a`.v > 5) AND (`a`.ent_id = e.id))))"#,
                 ),
                 (
                     "a",
-                    r#"SELECT DISTINCT `l`.`id` FROM link l JOIN entity e ON e.id = l.ent_id WHERE (true) AND (EXISTS (SELECT 1 FROM (R) AS `a` WHERE (`a`.ent_id = e.id) AND (`a`.v > 5)))"#,
+                    r#"SELECT `l`.`id` FROM `db`.`link` AS `l` WHERE (true) AND EXISTS (SELECT 1 FROM `db`.`entity` AS `e` WHERE (e.id = l.ent_id) AND EXISTS (SELECT 1 FROM (R) AS `a` WHERE (`a`.ent_id = e.id) AND (`a`.v > 5)))"#,
                 ),
             ],
         },

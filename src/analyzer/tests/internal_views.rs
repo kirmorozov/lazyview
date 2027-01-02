@@ -125,8 +125,8 @@ fn semi_join_lookups() {
     let (sql, order) = j.lookup_sql_multi(&[(2, "(R)".into()), (1, "(C)".into())]);
     assert_eq!(
         sql,
-        "SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE EXISTS (SELECT 1 FROM (C) AS `c` WHERE \
-         (c.id = o.customer_id) AND (true) AND (EXISTS (SELECT 1 FROM (R) AS `r` WHERE (`r`.id = c.region_id))))"
+        "SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE (true) AND EXISTS (SELECT 1 FROM (C) AS `c` WHERE \
+         (c.id = o.customer_id) AND EXISTS (SELECT 1 FROM (R) AS `r` WHERE (`r`.id = c.region_id)))"
     );
     assert_eq!(order, vec![1, 1, 0, 0]);
     // NOT IN: a NULL key or a NULL operand relates every row.
@@ -183,7 +183,7 @@ fn semi_joins_over_joined_subqueries() {
     let (sql, order) = g.lookup_sql_multi(&[(2, "(I)".into()), (1, "(O)".into())]);
     assert_eq!(
         sql,
-        "SELECT DISTINCT c.region_id FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, (I) AS `i` \
+        "SELECT c.region_id FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, (I) AS `i` \
          WHERE (`i`.order_id = `o`.id) AND (`o`.customer_id = c.id) AND (`i`.qty > 4)))"
     );
     assert_eq!(order, vec![1, 1, 0, 0]);
@@ -196,7 +196,7 @@ fn semi_joins_over_joined_subqueries() {
     // With a table of the view's FROM: its own substitution, the subquery's EXISTS.
     let (sql, order) = g.lookup_sql_multi(&[(1, "(O)".into()), (0, "(C)".into())]);
     assert!(
-        sql.starts_with("SELECT DISTINCT c.region_id FROM (C) AS `c` WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, `db`.`order_items` AS `i` "),
+        sql.starts_with("SELECT c.region_id FROM (C) AS `c` WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, `db`.`order_items` AS `i` "),
         "{sql}"
     );
     assert_eq!(order, vec![1, 1, 0, 0]);
