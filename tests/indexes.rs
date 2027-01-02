@@ -4700,7 +4700,14 @@ fn idx_unique_violated_reports_and_survives() {
         "idx_unique_violated_reports_and_survives",
         |ctx| async move {
             let spec = ViewSpec::new("entity_status", Kind::Incremental, SEL_STATUS);
-            let (db, mut eng, mut sc) = open(&ctx, "idx_e12", A, &spec, &[]).await?;
+            let (db, mut eng, mut sc) = open(
+                &ctx,
+                "idx_e12",
+                A,
+                &spec,
+                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+            )
+            .await?;
             unique_refused(&mut eng, &mut sc, "source", None, Refused::Unproven).await?;
             // (c) forgotten: the user fixes the data, and nothing builds the index any more.
             exec(&mut sc, "DELETE FROM entities WHERE id = 14").await?;
@@ -4708,7 +4715,10 @@ fn idx_unique_violated_reports_and_survives() {
             for round in 0..2u32 {
                 // A restart: the record is read back, and the pass after it skips it.
                 eng.stop().await?;
-                eng = ctx.start_engine(&db, &[])?;
+                eng = ctx.start_engine(
+                    &db,
+                    &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+                )?;
                 // The counter the two waits below measure the start's index pass against: the pass
                 // that judges the record the start read back is the pass that asks this target for
                 // its indexes, so its read is the witness that the line was written (or never was).
@@ -4845,7 +4855,7 @@ fn idx_unique_violated_reports_and_survives() {
                 &ctx,
                 &CASE_E12_PG,
                 Some("pg"),
-                &[],
+                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
                 |client, schema, mut eng, mut sc| async move {
                     let pg = Some((&client, schema.as_str()));
                     unique_refused(&mut eng, &mut sc, "pg", pg, Refused::Unproven).await?;
@@ -6094,7 +6104,14 @@ async fn wait_index_pass_after_restart(eng: &mut Engine) -> Result<()> {
 /// One mysql84 leg: build once, stop, change only the declaration's case, restart, and prove that
 /// neither the original index nor the binlog was replaced.
 async fn case_only_declaration_mysql(ctx: &Arc<Ctx>, tag: &str, declaration: &str) -> Result<()> {
-    let (db, mut eng, mut sc) = open(ctx, tag, CASE_H1.ddl, &spec_of(&CASE_H1, None), &[]).await?;
+    let (db, mut eng, mut sc) = open(
+        ctx,
+        tag,
+        CASE_H1.ddl,
+        &spec_of(&CASE_H1, None),
+        &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+    )
+    .await?;
     settle(
         &mut eng,
         &mut sc,
@@ -6122,7 +6139,10 @@ async fn case_only_declaration_mysql(ctx: &Arc<Ctx>, tag: &str, declaration: &st
     case_only_declaration_update(&mut sc, declaration).await?;
     // The marker is after the metadata UPDATE, so its definition text cannot be mistaken for DDL.
     let since = myf_binlog_pos(&mut sc).await?;
-    let mut eng = ctx.start_engine(&db, &[])?;
+    let mut eng = ctx.start_engine(
+        &db,
+        &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+    )?;
     settle(
         &mut eng,
         &mut sc,
@@ -6172,7 +6192,11 @@ async fn case_only_declaration_pg(ctx: &Arc<Ctx>, declaration: &str) -> Result<(
     let pgdb = pg::new_pg_db(&server, "idx_case_pg").await?;
     pg::leg_ran(ctx.test.as_str(), "case-only declaration", &server);
     let spec = spec_of(&CASE_H1, Some("pg"));
-    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let mut env = target_env(&[("pg", &pgdb.dsn)]);
+    env.push((
+        "LAZYVIEW_TEST_INDEX_RECHECK_MS".to_string(),
+        "400".to_string(),
+    ));
     let ov = ov_refs(&env);
     let (db, mut eng, mut sc) = open(ctx, "idx_case_pg", CASE_H1.ddl, &spec, &ov).await?;
     settle(
@@ -13919,8 +13943,14 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
         "idx_a_broken_declaration_says_once_then_again_at_every_start",
         |ctx| async move {
             let case = im_case("lvt_im_broken", &[IM_DECL]);
-            let (db, mut eng, mut sc) =
-                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            let (db, mut eng, mut sc) = open(
+                &ctx,
+                case.tag,
+                case.ddl,
+                &spec_of(case, None),
+                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+            )
+            .await?;
             check_myf(&mut eng, &mut sc, case, "source").await?;
             let before = eng.snapshot();
             // (a) the operator's edit: one good line and one broken one, in the same definition.
@@ -14019,7 +14049,10 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             // line. `start_engine` returns while the engine is still connecting, and counting the
             // lines before that counts an empty file (measured: engine-1.log held 0 lines).
             eng.stop().await?;
-            let mut eng = ctx.start_engine(&db, &[])?;
+            let mut eng = ctx.start_engine(
+                &db,
+                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+            )?;
             let base = eng.snapshot().index_catalog_reads;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
@@ -14080,7 +14113,11 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             let pgcase = im_case("lvt_im_broken_pg", &[IM_DECL]);
             let pgdb = pg::new_pg_db(&server, "lvt_im_broken_pg").await?;
             pg::leg_ran(&ctx.test, "IM-broken", &server);
-            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let mut env = target_env(&[("pg", &pgdb.dsn)]);
+            env.push((
+                "LAZYVIEW_TEST_INDEX_RECHECK_MS".to_string(),
+                "400".to_string(),
+            ));
             let (src, mut eng, mut sc) = open(
                 &ctx,
                 pgcase.tag,
