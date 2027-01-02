@@ -1142,10 +1142,12 @@ pub enum RebuildReason {
     /// Defensive compatibility for a legacy direct boolean write. Production setters use
     /// [`ViewDirty::mark_rebuild`], so this is an alarm rather than a silently guessed cause.
     Unknown,
+    /// A row image omitted a column that a route reads by position.
+    ShortImage,
 }
 
 impl RebuildReason {
-    pub const ALL: [RebuildReason; 28] = [
+    pub const ALL: [RebuildReason; 29] = [
         RebuildReason::CascadingForeignKey,
         RebuildReason::UnreadableImage,
         RebuildReason::DerivationFailure,
@@ -1173,6 +1175,7 @@ impl RebuildReason {
         RebuildReason::ViewTableLost,
         RebuildReason::IndexRebuild,
         RebuildReason::PlanRetry,
+        RebuildReason::ShortImage,
         RebuildReason::Unknown,
     ];
 
@@ -1206,6 +1209,7 @@ impl RebuildReason {
             RebuildReason::ViewTableLost => "view-table-lost",
             RebuildReason::IndexRebuild => "index-rebuild",
             RebuildReason::PlanRetry => "plan-retry",
+            RebuildReason::ShortImage => "short-row-image",
             RebuildReason::Unknown => "unknown",
         }
     }
@@ -1278,6 +1282,16 @@ impl std::ops::BitOrAssign for RebuildReasons {
     }
 }
 
+/// A fixed-size source coordinate for a whole-refresh cause. Names are resolved only when the
+/// refresh log line is written; no table string is allocated on the event path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebuildTable {
+    Alias(u16),
+    CascadeParent(u16),
+    CascadeChild(u16),
+    Unknown,
+}
+
 /// Buffered changes for one view (one plan version).
 #[derive(Default, Debug)]
 pub struct ViewDirty {
@@ -1322,6 +1336,8 @@ pub struct ViewDirty {
     /// The typed causes of `rebuild`. Kept beside the boolean so existing fast-path checks stay
     /// unchanged; [`Self::mark_rebuild`] is the only production way to set the boolean.
     pub rebuild_reasons: RebuildReasons,
+    /// First cause of the whole-view refresh, with its fixed-size source coordinate.
+    pub(crate) all_cause: Option<(RebuildReason, RebuildTable)>,
     /// Marks counted for the view's statistics (stays with the buffer on [`Self::take`], not
     /// carried by [`Self::merge`]; folded and reset once per flush).
     pub tally: Tally,
@@ -1427,6 +1443,58 @@ impl ViewDirty {
         self.rebuild_reasons.insert(reason);
     }
 
+    /// Marks a whole-view refresh and records its first source coordinate. Cost: O(1), one
+    /// fixed-size store only while unset; no allocation, query, or collection walk.
+    #[inline]
+    pub(crate) fn mark_all_with_reason(&mut self, reason: RebuildReason, table: RebuildTable) {
+        if !self.all {
+            self.all_cause = None;
+        }
+        self.all = true;
+        if self.all_cause.is_none() {
+            self.all_cause = Some((reason, table));
+        }
+    }
+
+    /// The plan-aware form, retaining the global aggregate's one-row tally.
+    #[inline]
+    pub(crate) fn mark_all_plan_with_reason(
+        &mut self,
+        plan: &ViewPlan,
+        reason: RebuildReason,
+        table: RebuildTable,
+    ) {
+        if matches!(plan.mode, Mode::Global) {
+            self.tally.id(!self.all);
+        }
+        self.mark_all_with_reason(reason, table);
+    }
+
+    /// Carries an existing whole-view cause into a branch without inventing a new trigger.
+    #[inline]
+    pub(crate) fn inherit_all_cause(&mut self, cause: Option<(RebuildReason, RebuildTable)>) {
+        self.all = true;
+        if self.all_cause.is_none() {
+            self.all_cause = cause;
+        }
+    }
+
+    /// Clears whole-view debt and its refresh-log cause together.
+    #[inline]
+    pub(crate) fn clear_all(&mut self) {
+        self.all = false;
+        self.all_cause = None;
+    }
+
+    /// Restores a whole-view ask saved before a failed refresh, including its first cause.
+    #[inline]
+    pub(crate) fn restore_all(&mut self, all: bool, cause: Option<(RebuildReason, RebuildTable)>) {
+        if all && !self.all {
+            self.all_cause = cause;
+        }
+        self.all |= all;
+    }
+
     /// Carries an already-owed rebuild without inventing a new cause. This is used when a round
     /// cannot start its build yet or when a build hands its debt to the next version.
     #[inline]
@@ -1459,6 +1527,7 @@ impl ViewDirty {
         out.all = self.all;
         out.rebuild = self.rebuild;
         out.rebuild_reasons = self.rebuild_reasons;
+        out.all_cause = self.all_cause;
         let mut left = limit.max(1);
         self.clone_keys_bounded_into(&mut out, &mut left);
         out.rebalance();
@@ -1554,6 +1623,7 @@ impl ViewDirty {
             target.all = source.all;
             target.rebuild = source.rebuild;
             target.rebuild_reasons = source.rebuild_reasons;
+            target.all_cause = source.all_cause;
             source.clone_keys_bounded_into(target, left);
         }
     }
@@ -1593,7 +1663,7 @@ impl ViewDirty {
         let removed = remove_claimed(&mut self.name_pending, &claimed.name_pending);
         self.account_vec_removal(removed);
         if claimed.all {
-            self.all = false;
+            self.clear_all();
             self.rebuild = false;
         } else {
             self.rebuild &= !claimed.rebuild;
@@ -2245,6 +2315,9 @@ impl ViewDirty {
         added += extend_set_counted(&mut self.holds, other.holds);
         added += extend_set_counted(&mut self.name_pending, other.name_pending);
         self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+        if !self.all && other.all {
+            self.all_cause = other.all_cause;
+        }
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.rebuild_reasons |= other.rebuild_reasons;
@@ -2284,6 +2357,9 @@ impl ViewDirty {
         extend_set(&mut self.marks, other.marks);
         extend_set(&mut self.holds, other.holds);
         extend_set(&mut self.name_pending, other.name_pending);
+        if !self.all && other.all {
+            self.all_cause = other.all_cause;
+        }
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.rebuild_reasons |= other.rebuild_reasons;
@@ -2308,6 +2384,9 @@ impl ViewDirty {
     pub fn mark_all(&mut self, plan: &ViewPlan) {
         if matches!(plan.mode, Mode::Global) {
             self.tally.id(!self.all);
+        }
+        if !self.all {
+            self.all_cause = None;
         }
         self.all = true;
     }
@@ -2352,7 +2431,7 @@ impl ViewDirty {
         let rebuild_reasons = self.rebuild_reasons;
         let rest = self.take();
         self.images = Vec::new();
-        self.all = false;
+        self.clear_all();
         self.rebuild = rebuild;
         self.rebuild_reasons = rebuild_reasons;
         self.tally = Default::default();
@@ -2935,7 +3014,11 @@ pub(crate) fn feed_with_image(
         return Fed::Skipped;
     }
     if !matches!(plan.mode, Mode::Spj | Mode::Grouped) {
-        dirty.mark_all(plan);
+        dirty.mark_all_plan_with_reason(
+            plan,
+            RebuildReason::UntracedChange,
+            RebuildTable::Alias(u16::try_from(alias).unwrap_or(u16::MAX)),
+        );
         return Fed::Recorded;
     }
     if let Some(cols) = &a.direct_unit {
@@ -3097,7 +3180,11 @@ pub(crate) fn feed_cascade_with_image(
         }
     }
     if !matches!(plan.mode, Mode::Spj | Mode::Grouped) {
-        dirty.mark_all(plan);
+        dirty.mark_all_plan_with_reason(
+            plan,
+            RebuildReason::UntracedChange,
+            RebuildTable::CascadeParent(u16::try_from(ci).unwrap_or(u16::MAX)),
+        );
         return Fed::Recorded;
     }
     if c.derived {
@@ -9791,5 +9878,26 @@ pub(crate) mod tests {
             d.derive[site],
             [base(4), base(6)].into_iter().collect::<KeySet>()
         );
+    }
+
+    #[test]
+    fn whole_refresh_cause_is_first_and_clears_with_debt() {
+        let first = (RebuildReason::ShortImage, RebuildTable::Alias(2));
+        let second = (
+            RebuildReason::BlindCascadeRoute,
+            RebuildTable::CascadeParent(1),
+        );
+        let mut dirty = ViewDirty::for_aliases(3);
+        dirty.mark_all_with_reason(first.0, first.1);
+        dirty.mark_all_with_reason(second.0, second.1);
+        assert_eq!(dirty.all_cause, Some(first));
+        let mut incoming = ViewDirty::for_aliases(3);
+        incoming.mark_all_with_reason(second.0, second.1);
+        dirty.merge(incoming);
+        assert_eq!(dirty.all_cause, Some(first));
+        dirty.clear_all();
+        assert!(!dirty.all && dirty.all_cause.is_none());
+        dirty.restore_all(true, Some(second));
+        assert_eq!(dirty.all_cause, Some(second));
     }
 }

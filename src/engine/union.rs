@@ -34,17 +34,15 @@ impl Engine {
         let branches = plan.branches.clone().expect("UNION plan without branches");
         // These two flags are not whole-UNION rebuild requests. Normalize them into branch-local
         // debt; the shadow reader streams whichever branch owes the read.
-        if dirty.rebuild {
+        if dirty.rebuild || dirty.all {
+            let cause = dirty.all_cause;
             dirty.rebuild = false;
             dirty.rebuild_reasons = Default::default();
+            dirty.clear_all();
             for (b, bp) in branches.plans.iter().enumerate() {
-                dirty.branch_mut(b, bp.aliases.len()).all = true;
-            }
-        }
-        if dirty.all {
-            dirty.all = false;
-            for (b, bp) in branches.plans.iter().enumerate() {
-                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                dirty
+                    .branch_mut(b, bp.aliases.len())
+                    .inherit_all_cause(cause);
             }
         }
         let mut out = Refreshed::default();
@@ -70,6 +68,7 @@ impl Engine {
             // Only a pre-existing whole-branch cause (or a Full branch) may use the delete/copy
             // executor. A target failure below does not participate in this decision.
             let whole_branch = bd.all || full_mode;
+            let whole_cause = bd.all_cause;
             let branch_layout = mv::branch_layout(layout, plan, b);
             let branch_recent = recent.branch_mut(b);
             let result = if whole_branch {
@@ -95,6 +94,9 @@ impl Engine {
                     resolved.units = std::mem::take(&mut r.units);
                     resolved.partial = std::mem::take(&mut r.partial);
                     resolved.all = whole_branch;
+                    if whole_branch {
+                        resolved.all_cause = whole_cause;
+                    }
                     resolved.rebalance();
                     let resolved = Arc::new(resolved);
                     let failed_batches = std::mem::take(&mut r.failed_batches);
@@ -277,7 +279,7 @@ impl Engine {
             dirty.holds.clear();
             dirty.name_pending.clear();
             dirty.branches.clear();
-            dirty.all = false;
+            dirty.clear_all();
             dirty.rebuild = false;
             dirty.rebuild_reasons = Default::default();
         } else {

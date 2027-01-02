@@ -1,6 +1,7 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, RebuildReason, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, RebuildReason,
+    RebuildTable, ViewDirty,
 };
 pub(super) use crate::accumulate::{INT_KEY_BYTES, KEY_BYTES};
 use crate::analyze::ViewPlan;
@@ -3552,7 +3553,10 @@ impl Engine {
                     // for a non-row event with no branch coordinate: answer it with branch-local
                     // refreshes, never by setting the synthetic plan's whole-view rebuild flag.
                     for (b, bp) in branches.plans.iter().enumerate() {
-                        d.branch_mut(b, bp.aliases.len()).all = true;
+                        d.branch_mut(b, bp.aliases.len()).mark_all_with_reason(
+                            RebuildReason::UntracedChange,
+                            Self::rebuild_table_for_route(r.kind),
+                        );
                     }
                 } else if plan.is_incremental() {
                     // Cost (guard R3): this site is O(1) for the reason itself (Copy enum + u64
@@ -3566,6 +3570,22 @@ impl Engine {
             }
         }
         self.first_dirty.get_or_insert_with(Instant::now);
+    }
+
+    /// The fixed-size source coordinate carried by a route. Cost: O(1), with no allocation.
+    fn rebuild_table_for_route(kind: RouteKind) -> RebuildTable {
+        let index = |i: usize| u16::try_from(i).unwrap_or(u16::MAX);
+        match kind {
+            RouteKind::Alias(ai) => RebuildTable::Alias(index(ai)),
+            RouteKind::UnionAlias(_, ai) | RouteKind::UnionGlobal(_, ai) => {
+                RebuildTable::Alias(index(ai))
+            }
+            RouteKind::Cascade(ci) => RebuildTable::CascadeParent(index(ci)),
+            RouteKind::UnionCascade(_, ci) => RebuildTable::CascadeParent(index(ci)),
+            RouteKind::MapChild(ci) => RebuildTable::CascadeChild(index(ci)),
+            RouteKind::UnionMapChild(_, ci) => RebuildTable::CascadeChild(index(ci)),
+            _ => RebuildTable::Unknown,
+        }
     }
 
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
@@ -3716,7 +3736,10 @@ impl Engine {
                         if blind[ri] {
                             // The branch cache is missing, so this branch owes a fresh read of
                             // itself. It is not a reason to rebuild every UNION branch.
-                            bd.all = true;
+                            bd.mark_all_with_reason(
+                                RebuildReason::BlindCascadeRoute,
+                                Self::rebuild_table_for_route(r.kind),
+                            );
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         } else {
@@ -3731,7 +3754,10 @@ impl Engine {
                             .plans[b];
                         let bd = dirty.branch_mut(b, bp.aliases.len());
                         if blind[ri] {
-                            bd.all = true;
+                            bd.mark_all_with_reason(
+                                RebuildReason::BlindCascadeRoute,
+                                Self::rebuild_table_for_route(r.kind),
+                            );
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         } else {
@@ -3906,7 +3932,13 @@ impl Engine {
                     match r.kind {
                         RouteKind::UnionAlias(b, _) | RouteKind::UnionGlobal(b, _) => {
                             let bp = &branches.plans[b];
-                            dirty.branch_mut(b, bp.aliases.len()).mark_all(bp);
+                            dirty
+                                .branch_mut(b, bp.aliases.len())
+                                .mark_all_plan_with_reason(
+                                    bp,
+                                    RebuildReason::ShortImage,
+                                    Self::rebuild_table_for_route(r.kind),
+                                );
                         }
                         RouteKind::UnionFull(b, _) => {
                             dirty.branch_mut(b, 0).all = true;
@@ -3916,13 +3948,19 @@ impl Engine {
                             let bd = dirty.branch_mut(b, bp.aliases.len());
                             bd.short_image();
                             bd.cache.distrust = true;
-                            bd.all = true;
+                            bd.mark_all_with_reason(
+                                RebuildReason::ShortImage,
+                                Self::rebuild_table_for_route(r.kind),
+                            );
                         }
                         _ => {
                             // No UNION route should reach this arm. If an old route does, keep
                             // the debt branch-local rather than rebuilding the synthetic plan.
                             for (b, bp) in branches.plans.iter().enumerate() {
-                                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                                dirty.branch_mut(b, bp.aliases.len()).mark_all_with_reason(
+                                    RebuildReason::ShortImage,
+                                    Self::rebuild_table_for_route(r.kind),
+                                );
                             }
                         }
                     }
@@ -4073,7 +4111,11 @@ impl Engine {
                         }
                     }
                 } else {
-                    dirty.mark_all(plan);
+                    dirty.mark_all_plan_with_reason(
+                        plan,
+                        RebuildReason::ShortImage,
+                        Self::rebuild_table_for_route(r.kind),
+                    );
                     if cascade {
                         // The map never classified this row either: same one count per view
                         // per flush and the same distrust the feed path charges a short image
@@ -4086,7 +4128,7 @@ impl Engine {
                 ver_since.get_or_insert_with(|| since.clone());
             }
         }
-        for (slot, next) in self.core_reads.get(key).cloned().unwrap_or_default() {
+        for (slot, next, alias) in self.core_reads.get(key).cloned().unwrap_or_default() {
             // The core's consumer reads the image by position and cannot skip a short one:
             // the whole-view refresh for every version it runs.
             let Some((plan, dirty, ver_since)) = self.version_of(RouteT {
@@ -4097,7 +4139,11 @@ impl Engine {
             }) else {
                 continue;
             };
-            dirty.mark_all(plan);
+            dirty.mark_all_plan_with_reason(
+                plan,
+                RebuildReason::ShortImage,
+                RebuildTable::Alias(alias),
+            );
             ver_since.get_or_insert_with(|| since.clone());
         }
         self.first_dirty.get_or_insert_with(Instant::now);
