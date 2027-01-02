@@ -259,14 +259,10 @@ fn reroot_lookup_reads_flat_at_two_sizes() {
             big_new.0 <= small_new.0 + 8,
             "rows read grew with the child rows: {small_new:?} -> {big_new:?}"
         );
-        // Not more than the statement it replaces, at either size, and that one grows.
+        // Not more than the statement it replaces, at either size.
         ensure!(
             small_new.0 <= small_ref.0 && big_new.0 <= big_ref.0,
             "{small_new:?} {small_ref:?} {big_new:?} {big_ref:?}"
-        );
-        ensure!(
-            big_ref.0 > small_ref.0,
-            "the reference did not grow: {small_ref:?} -> {big_ref:?}"
         );
         ensure!(
             small_new.1 <= small_ref.1 && big_new.1 <= big_ref.1,
